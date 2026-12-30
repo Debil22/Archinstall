@@ -1,74 +1,277 @@
-#!/bin/bash
-set -e
+#!/usr/bin/env bash
+# ==============================================================================
+# Полностью автоматическая установка Arch Linux (UEFI и Legacy BIOS).
+#
+# ВНИМАНИЕ! СКРИПТ ПОЛНОСТЬЮ СТИРАЕТ ДИСК $DISK (по умолчанию /dev/sda)
+# БЕЗ ЗАПРОСА ПОДТВЕРЖДЕНИЯ. Запускать только с установочного ISO Arch Linux,
+# выбрав правильный диск:  DISK=/dev/nvme0n1 ./archinstall.sh
+# ==============================================================================
+set -Eeuo pipefail
 
-echo "=== АВТОУСТАНОВКА ARCH LINUX (ext4 + UEFI) ==="
-echo "WARNING: ВЕСЬ диск /dev/sda будет полностью стёрт!"
-read -p "Продолжить? (y/N): " confirm
-if [[ ! $confirm =~ ^[Yy]$ ]]; then
-    echo "Отмена."
-    exit 1
+# ============================== НАСТРОЙКИ =====================================
+# Любую переменную можно переопределить из окружения, например:
+# DISK=/dev/nvme0n1 TARGET_HOSTNAME=myarch ./archinstall.sh
+
+DISK="${DISK:-/dev/sda}"                       # целевой диск (будет стёрт целиком)
+TARGET_HOSTNAME="${TARGET_HOSTNAME:-arch}"     # имя компьютера
+USERNAME="${USERNAME:-arch}"                   # основной пользователь (с sudo)
+USER_PASSWORD="${USER_PASSWORD:-arch}"         # пароль пользователя
+ROOT_PASSWORD="${ROOT_PASSWORD:-archlinux}"    # пароль root
+TIMEZONE="${TIMEZONE:-Europe/Moscow}"          # часовой пояс
+LOCALE="${LOCALE:-ru_RU.UTF-8}"                # локаль системы
+KEYMAP="${KEYMAP:-ru}"                         # раскладка консоли
+FONT="${FONT:-cyr-sun16}"                      # шрифт консоли
+REBOOT="${REBOOT:-1}"                          # 1 = перезагрузиться после установки
+ALLOW_MOUNTED="${ALLOW_MOUNTED:-0}"            # 1 = разрешить смонтированный диск
+EFI_SIZE="${EFI_SIZE:-1GiB}"                   # размер EFI-раздела (GPT/UEFI)
+# ==============================================================================
+
+MNT=/mnt
+LOG_FILE=/var/log/archinstall.log
+UEFI=0
+
+log()  { printf '\n\033[1;32m==> %s\033[0m\n' "$*"; }
+warn() { printf '\n\033[1;33m[!] %s\033[0m\n' "$*"; }
+die()  { printf '\n\033[1;31m[ОШИБКА] %s\033[0m\n' "$*" >&2; exit 1; }
+
+cleanup() {
+    local rc=$?
+    if mountpoint -q "$MNT"; then
+        umount -R "$MNT" 2>/dev/null || true
+    fi
+    if (( rc != 0 )); then
+        warn "Установка прервана (код $rc). Диск $DISK мог быть уже изменён."
+    fi
+}
+trap cleanup EXIT
+
+part_path() {
+    # /dev/sda1 для sda, /dev/nvme0n1p1 для nvme0n1
+    if [[ "$DISK" =~ [0-9]$ ]]; then
+        printf '%sp%s' "$DISK" "$1"
+    else
+        printf '%s%s' "$DISK" "$1"
+    fi
+}
+
+# ------------------------------ Проверки --------------------------------------
+[[ $EUID -eq 0 ]] || die "Запустите скрипт от root."
+[[ -b "$DISK" ]] || die "Диск $DISK не найден. Укажите его через DISK=/dev/... "
+[[ "$(lsblk -ndo TYPE "$DISK")" == "disk" ]] || die "$DISK не является целым диском."
+
+mkdir -p "$(dirname "$LOG_FILE")"
+exec > >(tee -a "$LOG_FILE") 2>&1
+
+log "Автоустановка Arch Linux: диск $DISK, лог $LOG_FILE"
+
+if [[ -d /sys/firmware/efi ]]; then
+    UEFI=1
+    log "Режим загрузки: UEFI"
+else
+    UEFI=0
+    log "Режим загрузки: Legacy BIOS"
 fi
 
-printf 'g\nn\n\n\n+512M\nt\n1\nef00\nn\n\n\n\nw\n' | fdisk /dev/sda
+mounted="$(lsblk -nr -o MOUNTPOINTS "$DISK" | tr -d '[:space:]')"
+if [[ -n "$mounted" && "$ALLOW_MOUNTED" != "1" ]]; then
+    die "На диске $DISK есть смонтированные разделы. Отмонтируйте их или задайте ALLOW_MOUNTED=1."
+fi
 
-mkfs.vfat -F32 /dev/sda1
-mkfs.ext4 -F /dev/sda2
+if [[ -d /run/archiso ]]; then
+    live_src="$(findmnt -no SOURCE /run/archiso/bootmnt 2>/dev/null || true)"
+    if [[ -n "$live_src" ]]; then
+        live_disk="/dev/$(lsblk -no PKNAME "$live_src" 2>/dev/null | head -n1 || true)"
+        if [[ "$live_disk" != "/dev/" && ( "$live_disk" == "$DISK" || "$(readlink -f "$live_disk")" == "$(readlink -f "$DISK")" ) ]]; then
+            die "$DISK — носитель, с которого загружен live-образ. Выберите другой диск."
+        fi
+    fi
+fi
 
-mount /dev/sda2 /mnt
-mkdir -p /mnt/boot
-mount /dev/sda1 /mnt/boot
+# Недостающие утилиты из live-окружения
+missing=()
+for cmd in pacstrap genfstab arch-chroot sfdisk mkfs.ext4 mkfs.vfat wipefs; do
+    command -v "$cmd" >/dev/null 2>&1 || missing+=("$cmd")
+done
+if ((${#missing[@]})); then
+    log "Установка недостающих утилит в live-окружение: ${missing[*]}"
+    pacman -Sy --noconfirm --needed dosfstools util-linux arch-install-scripts
+fi
 
-pacstrap /mnt base base-devel linux-zen linux-zen-headers linux-firmware dosfstools \
-         intel-ucode iucode-tool nano networkmanager grub efibootmgr
+log "Проверка доступа в интернет..."
+network_ok=0
+for _ in {1..30}; do
+    if ping -c1 -W2 archlinux.org >/dev/null 2>&1; then
+        network_ok=1
+        break
+    fi
+    sleep 1
+done
+(( network_ok )) || die "Нет доступа в интернет. Проверьте сеть и повторите."
 
-genfstab -U /mnt >> /mnt/etc/fstab
+# ------------------------------ Разметка --------------------------------------
+log "Разметка диска $DISK — ВСЕ ДАННЫЕ БУДУТ УНИЧТОЖЕНЫ"
+umount -R "$MNT" 2>/dev/null || true
+swapoff -a 2>/dev/null || true
+wipefs -af "$DISK"
 
-cat > /mnt/chroot-install.sh << 'CHROOT'
-#!/bin/bash
-set -e
+if (( UEFI )); then
+    sfdisk --wipe always "$DISK" <<EOF
+label: gpt
+start=1MiB, size=${EFI_SIZE}, type=C12A7328-F81F-11D2-BA4B-00A0C93EC93B, name=ARCH_EFI
+type=0FC63DAF-8483-4772-8E79-3D69D8477DE4, name=ARCH_ROOT
+EOF
+else
+    sfdisk --wipe always "$DISK" <<EOF
+label: dos
+start=1MiB, type=83, bootable
+EOF
+fi
 
-ln -sf /usr/share/zoneinfo/Europe/Moscow /etc/localtime
+partprobe "$DISK" 2>/dev/null || true
+udevadm settle
+
+if (( UEFI )); then
+    EFI_PART="$(part_path 1)"
+    ROOT_PART="$(part_path 2)"
+else
+    EFI_PART=""
+    ROOT_PART="$(part_path 1)"
+fi
+
+for _ in {1..20}; do
+    [[ -b "$ROOT_PART" ]] && break
+    sleep 0.5
+done
+[[ -b "$ROOT_PART" ]] || die "Не удалось найти корневой раздел $ROOT_PART."
+if (( UEFI )); then
+    [[ -b "$EFI_PART" ]] || die "Не удалось найти EFI-раздел $EFI_PART."
+fi
+
+log "Форматирование разделов"
+if (( UEFI )); then
+    mkfs.vfat -F32 -n EFI "$EFI_PART"
+fi
+mkfs.ext4 -F -L ROOT "$ROOT_PART"
+
+log "Монтирование"
+mount "$ROOT_PART" "$MNT"
+if (( UEFI )); then
+    mkdir -p "$MNT/boot"
+    mount "$EFI_PART" "$MNT/boot"
+fi
+
+# ------------------------------ Установка -------------------------------------
+PACKAGES=(
+    base base-devel
+    linux-zen linux-zen-headers linux-firmware
+    intel-ucode amd-ucode
+    dosfstools e2fsprogs
+    networkmanager
+    grub efibootmgr
+    sudo nano git curl
+)
+
+log "Установка базовой системы (pacstrap)"
+pacstrap -K "$MNT" "${PACKAGES[@]}"
+
+log "Генерация /etc/fstab"
+genfstab -U "$MNT" > "$MNT/etc/fstab"
+
+log "Подготовка конфигурации для chroot"
+{
+    printf 'DISK=%q\n' "$DISK"
+    printf 'UEFI=%q\n' "$UEFI"
+    printf 'TARGET_HOSTNAME=%q\n' "$TARGET_HOSTNAME"
+    printf 'USERNAME=%q\n' "$USERNAME"
+    printf 'USER_PASSWORD=%q\n' "$USER_PASSWORD"
+    printf 'ROOT_PASSWORD=%q\n' "$ROOT_PASSWORD"
+    printf 'TIMEZONE=%q\n' "$TIMEZONE"
+    printf 'LOCALE=%q\n' "$LOCALE"
+    printf 'KEYMAP=%q\n' "$KEYMAP"
+    printf 'FONT=%q\n' "$FONT"
+} > "$MNT/root/archinstall.env"
+chmod 600 "$MNT/root/archinstall.env"
+
+cat > "$MNT/root/chroot-install.sh" <<'CHROOT'
+#!/usr/bin/env bash
+set -Eeuo pipefail
+source /root/archinstall.env
+
+echo "==> Часовой пояс: $TIMEZONE"
+ln -sf "/usr/share/zoneinfo/$TIMEZONE" /etc/localtime
 hwclock --systohc
-timedatectl set-ntp true
 
-cat > /etc/locale.gen << 'EOF'
-en_US.UTF-8 UTF-8
-ru_RU.UTF-8 UTF-8
-EOF
+echo "==> Локали"
+sed -i 's/^#en_US.UTF-8 UTF-8/en_US.UTF-8 UTF-8/' /etc/locale.gen
+if ! grep -q "^${LOCALE} " /etc/locale.gen; then
+    sed -i "s|^#${LOCALE} |${LOCALE} |" /etc/locale.gen
+fi
 locale-gen
-echo 'LANG=ru_RU.UTF-8' > /etc/locale.conf
+echo "LANG=$LOCALE" > /etc/locale.conf
 
-cat > /etc/vconsole.conf << 'EOF'
-KEYMAP=ru
-FONT=cyr-sun16
+cat > /etc/vconsole.conf <<EOF
+KEYMAP=$KEYMAP
+FONT=$FONT
 EOF
 
-echo 'arch' > /etc/hostname
-
-cat > /etc/hosts << 'EOF'
+echo "==> Сеть и имя хоста"
+echo "$TARGET_HOSTNAME" > /etc/hostname
+cat > /etc/hosts <<EOF
 127.0.0.1 localhost
 ::1 localhost
-127.0.0.1 arch.localdomain arch
+127.0.1.1 $TARGET_HOSTNAME.localdomain $TARGET_HOSTNAME
 EOF
 
+echo "==> Пересборка initramfs"
 mkinitcpio -P
 
-# Пароль root (поменяй при необходимости)
-echo 'root:archlinux' | chpasswd
+echo "==> Пароли и пользователь $USERNAME"
+printf 'root:%s\n' "$ROOT_PASSWORD" | chpasswd
+if ! id -u "$USERNAME" >/dev/null 2>&1; then
+    useradd -m -G wheel -s /bin/bash "$USERNAME"
+fi
+printf '%s:%s\n' "$USERNAME" "$USER_PASSWORD" | chpasswd
 
-# Установка и настройка GRUB (UEFI)
-grub-install --target=x86_64-efi --efi-directory=/boot --bootloader-id=GRUB
+install -d -m 0750 /etc/sudoers.d
+printf '%%wheel ALL=(ALL:ALL) ALL\n' > /etc/sudoers.d/10-wheel
+chmod 0440 /etc/sudoers.d/10-wheel
+visudo -cf /etc/sudoers.d/10-wheel >/dev/null
+
+echo "==> Загрузчик GRUB"
+if [[ "$UEFI" == "1" ]]; then
+    grub-install --target=x86_64-efi --efi-directory=/boot --bootloader-id=GRUB --recheck
+else
+    grub-install --target=i386-pc --recheck "$DISK"
+fi
 grub-mkconfig -o /boot/grub/grub.cfg
 
-# Включаем сеть
-systemctl enable NetworkManager
+echo "==> Включение служб"
+systemctl enable NetworkManager.service
+systemctl enable systemd-timesyncd.service
+systemctl enable fstrim.timer
+
+echo "==> Настройка внутри chroot завершена"
 CHROOT
+chmod 700 "$MNT/root/chroot-install.sh"
 
-chmod +x /mnt/chroot-install.sh
+log "Выполнение настройки в chroot"
+arch-chroot "$MNT" /bin/bash /root/chroot-install.sh
 
-arch-chroot /mnt /chroot-install.sh
+rm -f "$MNT/root/chroot-install.sh" "$MNT/root/archinstall.env"
+sync
 
-rm -f /mnt/chroot-install.sh
-umount -R /mnt
-echo "Установка завершена! Перезагружаюсь..."
-reboot
+log "Размонтирование"
+umount -R "$MNT"
+trap - EXIT
+
+log "Установка завершена!"
+echo "Пользователь: $USERNAME / пароль: $USER_PASSWORD"
+echo "Root:         пароль: $ROOT_PASSWORD"
+echo "Лог установки: $LOG_FILE"
+
+if [[ "$REBOOT" == "1" ]]; then
+    log "Перезагрузка..."
+    reboot
+else
+    log "Перезагрузка отключена (REBOOT=$REBOOT). Выполните reboot вручную."
+fi
