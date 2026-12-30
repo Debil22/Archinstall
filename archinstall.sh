@@ -12,7 +12,7 @@ set -Eeuo pipefail
 # Любую переменную можно переопределить из окружения, например:
 # DISK=/dev/nvme0n1 TARGET_HOSTNAME=myarch ./archinstall.sh
 
-DISK="${DISK:-/dev/sda}"                       # целевой диск (будет стёрт целиком)
+DISK="${DISK:-}"                               # целевой диск ('' = автоопределение, будет стёрт целиком)
 TARGET_HOSTNAME="${TARGET_HOSTNAME:-arch}"     # имя компьютера
 USERNAME="${USERNAME:-arch}"                   # основной пользователь (с sudo)
 USER_PASSWORD="${USER_PASSWORD:-arch}"         # пароль пользователя
@@ -45,22 +45,57 @@ cleanup() {
 }
 trap cleanup EXIT
 
-part_path() {
-    # /dev/sda1 для sda, /dev/nvme0n1p1 для nvme0n1
-    if [[ "$DISK" =~ [0-9]$ ]]; then
-        printf '%sp%s' "$DISK" "$1"
-    else
-        printf '%s%s' "$DISK" "$1"
+# Путь к live-носителю (если загружены с ISO), чтобы никогда не стереть его
+live_disk=""
+if [[ -d /run/archiso ]]; then
+    live_src="$(findmnt -no SOURCE /run/archiso/bootmnt 2>/dev/null || true)"
+    if [[ -n "$live_src" ]]; then
+        live_name="$(lsblk -no PKNAME "$live_src" 2>/dev/null | head -n1 || true)"
+        [[ -n "$live_name" ]] && live_disk="/dev/$live_name"
     fi
+fi
+
+# Автовыбор диска: подходит только целый диск, не съёмный, не read-only,
+# не live-носитель и без смонтированных разделов.
+list_candidate_disks() {
+    local path type rm ro mounted
+    while read -r path type rm ro; do
+        [[ "$type" == "disk" ]] || continue
+        [[ "$rm" == "1" || "$ro" == "1" ]] && continue
+        if [[ -n "$live_disk" && "$(readlink -f "$path")" == "$(readlink -f "$live_disk")" ]]; then
+            continue
+        fi
+        mounted="$(lsblk -nr -o MOUNTPOINTS "$path" | tr -d '[:space:]')"
+        [[ -n "$mounted" ]] && continue
+        printf '%s\n' "$path"
+    done < <(lsblk -dpnr -o PATH,TYPE,RM,RO)
+}
+
+# Разделы определяются через lsblk, поэтому поддерживаются любые имена:
+# /dev/sda1, /dev/sdb2, /dev/nvme0n1p1, /dev/mmcblk0p1, /dev/vda1 и т.п.
+list_partitions() {
+    lsblk -nr -o PATH,TYPE "$DISK" | awk '$2 == "part" { print $1 }'
 }
 
 # ------------------------------ Проверки --------------------------------------
 [[ $EUID -eq 0 ]] || die "Запустите скрипт от root."
-[[ -b "$DISK" ]] || die "Диск $DISK не найден. Укажите его через DISK=/dev/... "
-[[ "$(lsblk -ndo TYPE "$DISK")" == "disk" ]] || die "$DISK не является целым диском."
 
 mkdir -p "$(dirname "$LOG_FILE")"
 exec > >(tee -a "$LOG_FILE") 2>&1
+
+if [[ -z "$DISK" ]]; then
+    mapfile -t candidates < <(list_candidate_disks)
+    if ((${#candidates[@]} == 0)); then
+        die "Не найден подходящий диск для установки. Укажите его вручную: DISK=/dev/nvme0n1 ./archinstall.sh"
+    elif ((${#candidates[@]} > 1)); then
+        die "Найдено несколько дисков: ${candidates[*]}. Укажите нужный явно: DISK=/dev/... ./archinstall.sh"
+    fi
+    DISK="${candidates[0]}"
+    log "Диск не указан — выбран единственный подходящий: $DISK"
+fi
+
+[[ -b "$DISK" ]] || die "Диск $DISK не найден. Укажите его через DISK=/dev/... "
+[[ "$(lsblk -ndo TYPE "$DISK")" == "disk" ]] || die "$DISK не является целым диском."
 
 log "Автоустановка Arch Linux: диск $DISK, лог $LOG_FILE"
 
@@ -77,14 +112,8 @@ if [[ -n "$mounted" && "$ALLOW_MOUNTED" != "1" ]]; then
     die "На диске $DISK есть смонтированные разделы. Отмонтируйте их или задайте ALLOW_MOUNTED=1."
 fi
 
-if [[ -d /run/archiso ]]; then
-    live_src="$(findmnt -no SOURCE /run/archiso/bootmnt 2>/dev/null || true)"
-    if [[ -n "$live_src" ]]; then
-        live_disk="/dev/$(lsblk -no PKNAME "$live_src" 2>/dev/null | head -n1 || true)"
-        if [[ "$live_disk" != "/dev/" && ( "$live_disk" == "$DISK" || "$(readlink -f "$live_disk")" == "$(readlink -f "$DISK")" ) ]]; then
-            die "$DISK — носитель, с которого загружен live-образ. Выберите другой диск."
-        fi
-    fi
+if [[ -n "$live_disk" && ( "$(readlink -f "$live_disk")" == "$(readlink -f "$DISK")" ) ]]; then
+    die "$DISK — носитель, с которого загружен live-образ. Выберите другой диск."
 fi
 
 # Недостающие утилиты из live-окружения
@@ -130,22 +159,30 @@ fi
 partprobe "$DISK" 2>/dev/null || true
 udevadm settle
 
+expected_parts=1
+(( UEFI )) && expected_parts=2
+mapfile -t PARTS < <(list_partitions)
+for _ in {1..20}; do
+    ((${#PARTS[@]} >= expected_parts)) && break
+    sleep 0.5
+    mapfile -t PARTS < <(list_partitions)
+done
+((${#PARTS[@]} >= expected_parts)) || die "Не удалось определить разделы на $DISK (найдено: ${#PARTS[@]}, ожидалось: $expected_parts)."
+
 if (( UEFI )); then
-    EFI_PART="$(part_path 1)"
-    ROOT_PART="$(part_path 2)"
+    EFI_PART="${PARTS[0]}"
+    ROOT_PART="${PARTS[1]}"
 else
     EFI_PART=""
-    ROOT_PART="$(part_path 1)"
+    ROOT_PART="${PARTS[0]}"
 fi
 
-for _ in {1..20}; do
-    [[ -b "$ROOT_PART" ]] && break
-    sleep 0.5
-done
 [[ -b "$ROOT_PART" ]] || die "Не удалось найти корневой раздел $ROOT_PART."
 if (( UEFI )); then
     [[ -b "$EFI_PART" ]] || die "Не удалось найти EFI-раздел $EFI_PART."
+    log "EFI-раздел: $EFI_PART"
 fi
+log "Корневой раздел: $ROOT_PART"
 
 log "Форматирование разделов"
 if (( UEFI )); then
